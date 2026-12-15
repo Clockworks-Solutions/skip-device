@@ -1,7 +1,7 @@
 # SkipDevice
 
 The SkipDevice module is a dual-platform [Skip](https://skip.dev) framework that provides access to
-network reachability, device identity, location services, app runtime events, finite background activity,
+network reachability, Wi-Fi and VPN status, device identity, location services, app runtime events, finite background activity,
 and device sensor data (accelerometer, gyroscope, magnetometer, and barometer).
 
 On Apple platforms, the module wraps platform APIs such as
@@ -78,7 +78,36 @@ import SkipDevice
 let isReachable = NetworkReachability.isNetworkReachable
 ```
 
-### Network Reachability Permissions
+## Wi-Fi and VPN Status
+
+Use these independent snapshots when you need to check the current network.
+A device can be on Wi-Fi while a VPN carries the app's traffic.
+
+```swift
+let onWiFi = await NetworkStatus.isWiFiConnected()
+let vpn = await NetworkStatus.vpnStatus()
+```
+
+`vpnStatus()` returns `.detected` when it finds evidence of a VPN on the
+app's default network. The strength of that evidence varies by platform.
+
+- On **Android (API 23 and later)**, the check returns `.detected` when the OS
+  explicitly reports [`TRANSPORT_VPN`](https://developer.android.com/reference/android/net/NetworkCapabilities#TRANSPORT_VPN)
+  on the app's default network.
+- On **Apple platforms**, the check returns `.detected` when the preferred
+  interface has type [`.other`](https://developer.apple.com/documentation/network/nwinterface/interfacetype),
+  which includes both virtual and unrecognized interfaces. This can produce
+  a positive result even when no VPN is active.
+
+`.notDetected` means the check found no VPN evidence. With split tunneling,
+some destinations may still use a VPN. Neither check determines the route to
+a specific destination or identifies installed VPN apps.
+
+`.unknown` means the app could not assess its default network. On Android,
+this includes API levels below 23. Without `ACCESS_NETWORK_STATE`,
+`vpnStatus()` returns `.unknown` and `isWiFiConnected()` returns `false`.
+
+### Network Permissions
 
 | Platform | Requirement |
 |---|---|
@@ -123,6 +152,17 @@ print(identity.model ?? "Unknown model")
 | `brand` | Android `Build.BRAND` when available |
 | `device` | Android `Build.DEVICE` when available |
 | `product` | Android `Build.PRODUCT` when available |
+
+## Language Preferences
+
+Read the user's preferred languages in priority order as BCP-47 tags.
+
+```swift
+import SkipDevice
+
+let languages = DeviceLanguagePreferences.current
+// For example: ["en-US", "fr-CA"]
+```
 
 ## Location
 
@@ -227,6 +267,99 @@ Android manifest entries:
 <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION"/>
 ```
 
+## Geocoding
+
+Convert coordinates into place names and addresses (reverse geocoding), and place names or addresses into coordinates (forward geocoding).
+
+| | iOS | Android |
+|---|---|---|
+| API | [MKReverseGeocodingRequest](https://developer.apple.com/documentation/mapkit/mkreversegeocodingrequest) / [MKGeocodingRequest](https://developer.apple.com/documentation/mapkit/mkgeocodingrequest) on iOS 26+, [CLGeocoder](https://developer.apple.com/documentation/corelocation/clgeocoder) on earlier versions | [Geocoder](https://developer.android.com/reference/android/location/Geocoder) (listener API on API 33+, blocking API on a background thread below that) |
+
+`CLGeocoder` is deprecated from iOS 26 in favor of MapKit, so it is only used on earlier versions.
+The MapKit path is compiled only with Xcode 26 or later (Swift 6.2); older Xcode versions build the `CLGeocoder` path alone.
+
+### Reverse Geocoding
+
+```swift
+import SkipDevice
+
+let location = try await LocationProvider().fetchCurrentLocation()
+let places = try await GeocodingProvider().reverseGeocode(latitude: location.latitude, longitude: location.longitude, maxResults: 1)
+if let place = places.first {
+    print("\(place.subLocality ?? ""), \(place.locality ?? "")")
+}
+```
+
+### Forward Geocoding
+
+```swift
+import SkipDevice
+
+let places = try await GeocodingProvider().geocode(address: "Koramangala, Bengaluru", maxResults: 5)
+for place in places {
+    print("\(place.formattedAddress ?? ""): \(place.latitude), \(place.longitude)")
+}
+```
+
+Both methods take a `maxResults` (default 5) and return an empty array when nothing matches.
+iOS usually returns a single place for a reverse lookup, and returns a named place (such as "North Atlantic Ocean") where Android returns nothing.
+Geocoding services are rate-limited on both platforms, so debounce lookups made while the user is typing.
+`isAvailable` is `false` on Android devices without a geocoding backend (such as devices without Google Play services).
+
+### Geocoding Errors
+
+Every failed lookup throws a `GeocodingError` on both platforms; cancelling the task still throws a cancellation error.
+Its `code` says what went wrong:
+
+| Code | Meaning | iOS source | Android source |
+|---|---|---|---|
+| `.network` | The service could not be reached | `CLError.network`, `MKError.serverFailure`, `URLError` | `IOException`, `GeocodeListener.onError` |
+| `.throttled` | Too many requests; try again later | `MKError.loadingThrottled` (iOS 26+) | – |
+| `.invalidInput` | The request was invalid, such as a coordinate out of range | checked before the lookup | `IllegalArgumentException` |
+| `.unavailable` | The device has no geocoding service | – | `Geocoder.isPresent()` is `false` |
+| `.unknown` | Any other failure | other `CLError` / `MKError` | other exceptions |
+
+Before iOS 26, `CLGeocoder` reports rate limiting and rejected requests as `CLError.network`, so they surface as `.network`.
+
+```swift
+do {
+    let places = try await GeocodingProvider().geocode(address: query)
+} catch let error as GeocodingError where error.code == .network {
+    // offline: try again later
+}
+```
+
+### GeocodedPlace Properties
+
+Apart from the coordinate, every property is optional, and which ones are set depends on the place.
+
+| Property | Type | Description |
+|---|---|---|
+| `latitude` | `Double` | Latitude in degrees |
+| `longitude` | `Double` | Longitude in degrees |
+| `name` | `String?` | Name of the place, landmark, or street address |
+| `formattedAddress` | `String?` | Full address on a single line |
+| `subLocality` | `String?` | Neighborhood or district |
+| `locality` | `String?` | City |
+| `administrativeArea` | `String?` | State or province |
+| `postalCode` | `String?` | Postal or ZIP code |
+| `country` | `String?` | Localized country name |
+| `countryCode` | `String?` | ISO 3166-1 alpha-2 country code |
+
+Platform differences:
+
+- `administrativeArea` is the full name on Android (`"Karnataka"`), but usually the abbreviation on iOS (`"KA"`).
+- On iOS 26+, MapKit's new address types have no separate neighborhood, state, or postal code. These three fields are read from `MKMapItem.placemark`, which is deprecated in iOS 26 but still provided; they will be `nil` if a future iOS stops providing it.
+- Android's `Address.featureName` is often only a house number or postal code. In that case `name` is the house number and street (`"221 80 Feet Road"`), or the start of the first address line when there is no street.
+
+### Geocoding Permissions
+
+Geocoding does not require location permission. It does require network access, so Android apps must declare:
+
+```xml
+<uses-permission android:name="android.permission.INTERNET"/>
+```
+
 ## Application Runtime Events
 
 Monitor app lifecycle and memory pressure events through a single API on both platforms.
@@ -297,6 +430,7 @@ Use `do` / `catch` or task cancellation handling in app code so `BackgroundActiv
 | `notificationChannelID` | `tools.skip.device.background_activity` | Android notification channel identifier |
 | `notificationID` | `41001` | Android foreground notification identifier |
 | `notificationIconResourceName` | `ic_notification` | Android drawable resource name for the foreground notification icon |
+| `requiresAndroidWakeLock` | `false` | Keeps the CPU awake on Android while this activity runs. Requires `android.permission.WAKE_LOCK`. |
 
 ### Background Activity Reasons
 
@@ -311,11 +445,69 @@ On iOS and tvOS, `BackgroundActivity` wraps `UIApplication.beginBackgroundTask(w
 
 On Android, `BackgroundActivity` starts `skip.device.BackgroundActivityService` as a foreground service. Android 15 limits `dataSync` and `mediaProcessing` foreground services to 6 hours per 24 hours; the service implements `Service.onTimeout(int, int)` and stops promptly when Android reports a timeout.
 
+### Android wake locks and activity status
+
+Set `requiresAndroidWakeLock: true` when a transfer needs the CPU to stay awake. On Android,
+`begin` returns the activity identifier after the service enters the foreground and acquires
+any requested lock. It throws on startup failure or a ten-second acknowledgement timeout.
+Overlapping requests combine their service types and share one lock until the last request
+that needs it ends.
+
+```swift
+let request = BackgroundActivityRequest(name: "Transfer", reason: .localNetworkTransfer,
+                                        notificationID: 42, requiresAndroidWakeLock: true)
+let activityID = try await BackgroundActivity.begin(request)
+let status = BackgroundActivity.androidStatus(for: activityID)
+// End the activity when the transfer finishes, including on error or cancellation.
+await BackgroundActivity.end(activityID)
+```
+
+For an identifier returned by `begin`, `androidStatus(for:)` reports `"running"`, `"ended"`,
+or a diagnostic beginning with `"failed:"` if the service timed out or was destroyed.
+An unknown identifier returns `"ended"` on Android. Apple platforms return `"unavailable"`.
+
+### Android foreground notifications
+
+Call `skip.device.AndroidBackgroundActivityNotifications` on the Android main thread. Use
+the integer `notificationID` from the request (42 above). The string `activityID` returned
+by `begin` identifies the activity for `androidStatus(for:)` and `end(_:)`.
+
+| Method | Effect |
+|---|---|
+| `register(id, customize)` | Installs or replaces the callback and refreshes an active notification. The callback takes a `NotificationCompat.Builder` and returns an Android `Notification`. |
+| `refresh(id)` | Rebuilds the notification after its content changes. An inactive ID does not start the service. |
+| `remove(id)` | Removes the callback and restores default rendering for that ID. |
+
+An active customized notification takes priority over ordinary requests sharing the service.
+For lock-screen media controls, the app owns the media session, its playback state, and its
+playback actions. A Kotlin host or transpiled Swift code can attach that session to the
+foreground notification. For example, call this Swift helper on the Android main thread:
+
+```swift
+#if SKIP
+import android.app.Notification
+import android.content.Context
+import android.media.session.MediaSession
+import skip.device.AndroidBackgroundActivityNotifications
+
+func registerMediaNotification(_ id: Int, context: Context, token: MediaSession.Token) {
+    AndroidBackgroundActivityNotifications.register(id) { base in
+        let builder = Notification.Builder.recoverBuilder(context, base.build())
+        return builder.setStyle(Notification.MediaStyle().setMediaSession(token)).build()
+    }
+}
+#endif
+```
+
+In a Skip Fuse app, native Swift can call a bridged helper that owns this Android code.
+
 ### Background Activity Android Manifest
 
 Apps using `BackgroundActivity` must declare the foreground service and the service-type permissions needed by their chosen reasons:
 
 ```xml
+<!-- Include when a request uses requiresAndroidWakeLock. -->
+<uses-permission android:name="android.permission.WAKE_LOCK" />
 <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
 <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
 <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
@@ -575,11 +767,12 @@ Set `android:required="false"` so the app can still be installed on devices with
 
 | Capability | iOS Declaration | iOS Runtime | Android Declaration | Android Runtime |
 |---|---|---|---|---|
-| Network Reachability | None | None | `ACCESS_NETWORK_STATE` | None |
+| Network Reachability, Wi-Fi and VPN Status | None | None | `ACCESS_NETWORK_STATE` | None |
 | Device Identity | None | None | None | None |
 | Location | `NSLocationWhenInUseUsageDescription` | Yes (via `PermissionManager`) | `ACCESS_FINE_LOCATION` / `ACCESS_COARSE_LOCATION` | Yes (via `PermissionManager`) |
+| Geocoding | None | None | `INTERNET` | None |
 | Application Runtime Events | None | None | None | None |
-| Background Activity | None | None | `FOREGROUND_SERVICE` plus selected foreground-service type permissions | App-owned by use case |
+| Background Activity | None | None | `FOREGROUND_SERVICE` plus selected service-type permissions, and `WAKE_LOCK` when requesting a wake lock | App-owned by use case |
 | Accelerometer | `NSMotionUsageDescription` | None | None | None |
 | Gyroscope | `NSMotionUsageDescription` | None | None | None |
 | Magnetometer | `NSMotionUsageDescription` | None | None | None |
@@ -590,10 +783,13 @@ Set `android:required="false"` so the app can still be installed on devices with
 | API | Event / Value Type | Key Properties | `isAvailable` | `updateInterval` |
 |---|---|---|---|---|
 | `NetworkReachability` | -- | `.isNetworkReachable: Bool` (static) | -- | -- |
+| `NetworkStatus` | `VPNStatus`, `Bool` | `vpnStatus()`, `isWiFiConnected()` (static, async) | -- | -- |
 | `DeviceIdentity` | `DeviceIdentity` | `.current`, name, model, system, vendor, Android build fields | -- | -- |
 | `LocationProvider` | `LocationEvent` | latitude, longitude, altitude, speed, course, accuracy | Yes | No (1s default) |
+| `GeocodingProvider` | `GeocodedPlace` | `reverseGeocode(latitude:longitude:)`, `geocode(address:maxResults:)` | Yes | -- |
 | `ApplicationRuntimeProvider` | `ApplicationLifecycleEvent`, `MemoryPressureEvent` | lifecycle phase/kind, memory pressure level | -- | -- |
-| `BackgroundActivity` | `BackgroundActivityRequest` | `begin(_:)`, `end(_:)`, reason, notification metadata | -- | -- |
+| `BackgroundActivity` | `BackgroundActivityRequest` | `begin(_:)`, `end(_:)`, `androidStatus(for:)`, `requiresAndroidWakeLock` | -- | -- |
+| `AndroidBackgroundActivityNotifications` | Android notification | `register`, `refresh`, `remove` by notification ID | -- | -- |
 | `AccelerometerProvider` | `AccelerometerEvent` | x, y, z (G's) | Yes | Yes |
 | `GyroscopeProvider` | `GyroscopeEvent` | x, y, z (rad/s) | Yes | Yes |
 | `MagnetometerProvider` | `MagnetometerEvent` | x, y, z (microteslas) | Yes | Yes |
@@ -636,8 +832,3 @@ The general flow for contributing to this and any other Skip package is:
 4. Push your changes to your fork and ensure the CI checks all pass in the Actions tab
 5. Add your name to the Skip [Contributor Agreement](https://github.com/skiptools/clabot-config)
 6. Open a Pull Request from your fork with a description of your changes
-
-## License
-
-This software is licensed under the
-[Mozilla Public License 2.0](https://www.mozilla.org/MPL/).
